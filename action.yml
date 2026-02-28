@@ -1,0 +1,191 @@
+name: 'KafkaSpectre Audit'
+description: 'Audit Kafka clusters for unused topics, consumer group drift, and configuration issues'
+author: 'ppiankov'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  bootstrap-server:
+    description: 'Kafka bootstrap server(s), host:port (comma-separated for multiple)'
+    required: true
+  auth-mechanism:
+    description: 'SASL mechanism: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512'
+    required: false
+    default: ''
+  username:
+    description: 'SASL username'
+    required: false
+    default: ''
+  password:
+    description: 'SASL password'
+    required: false
+    default: ''
+  tls:
+    description: 'Enable TLS'
+    required: false
+    default: 'false'
+  tls-ca:
+    description: 'Path to TLS CA certificate'
+    required: false
+    default: ''
+  format:
+    description: 'Output format: text, json, sarif, or spectrehub'
+    required: false
+    default: 'text'
+  exclude-internal:
+    description: 'Exclude internal topics (__consumer_offsets, etc.)'
+    required: false
+    default: 'false'
+  exclude-topics:
+    description: 'Topic names/globs to exclude (comma-separated)'
+    required: false
+    default: ''
+  timeout:
+    description: 'Kafka query timeout'
+    required: false
+    default: '10s'
+  version:
+    description: 'KafkaSpectre version to use (e.g., 0.2.0). Defaults to latest.'
+    required: false
+    default: 'latest'
+  args:
+    description: 'Additional arguments to pass to kafkaspectre audit'
+    required: false
+    default: ''
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Security tab (requires format=sarif)'
+    required: false
+    default: 'false'
+
+outputs:
+  exit-code:
+    description: 'Normalized exit code from kafkaspectre audit'
+    value: ${{ steps.scan.outputs.exit-code }}
+  report-path:
+    description: 'Path to the generated report file'
+    value: ${{ steps.scan.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Determine version
+      id: version
+      shell: bash
+      run: |
+        if [ "${{ inputs.version }}" = "latest" ]; then
+          VERSION=$(gh release view --repo ppiankov/kafkaspectre --json tagName --jq '.tagName' | sed 's/^v//')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        else
+          echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+        fi
+      env:
+        GH_TOKEN: ${{ github.token }}
+
+    - name: Download KafkaSpectre
+      shell: bash
+      run: |
+        VERSION="${{ steps.version.outputs.version }}"
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+        esac
+        OS="linux"
+
+        ASSET="kafkaspectre_${VERSION}_${OS}_${ARCH}.tar.gz"
+        URL="https://github.com/ppiankov/kafkaspectre/releases/download/v${VERSION}/${ASSET}"
+
+        echo "Downloading KafkaSpectre ${VERSION} (${OS}/${ARCH})..."
+        curl -sSL "${URL}" -o /tmp/kafkaspectre.tar.gz
+        tar -xzf /tmp/kafkaspectre.tar.gz -C /tmp
+        chmod +x /tmp/kafkaspectre
+        echo "/tmp" >> "$GITHUB_PATH"
+
+    - name: Run KafkaSpectre audit
+      id: scan
+      shell: bash
+      run: |
+        ARGS="--bootstrap-server ${{ inputs.bootstrap-server }}"
+        ARGS="${ARGS} --output ${{ inputs.format }}"
+        ARGS="${ARGS} --timeout ${{ inputs.timeout }}"
+
+        if [ -n "${{ inputs.auth-mechanism }}" ]; then
+          ARGS="${ARGS} --auth-mechanism ${{ inputs.auth-mechanism }}"
+        fi
+
+        if [ -n "${{ inputs.username }}" ]; then
+          ARGS="${ARGS} --username ${{ inputs.username }}"
+        fi
+
+        if [ -n "${{ inputs.password }}" ]; then
+          ARGS="${ARGS} --password ${{ inputs.password }}"
+        fi
+
+        if [ "${{ inputs.tls }}" = "true" ]; then
+          ARGS="${ARGS} --tls"
+        fi
+
+        if [ -n "${{ inputs.tls-ca }}" ]; then
+          ARGS="${ARGS} --tls-ca ${{ inputs.tls-ca }}"
+        fi
+
+        if [ "${{ inputs.exclude-internal }}" = "true" ]; then
+          ARGS="${ARGS} --exclude-internal"
+        fi
+
+        if [ -n "${{ inputs.exclude-topics }}" ]; then
+          ARGS="${ARGS} --exclude-topics ${{ inputs.exclude-topics }}"
+        fi
+
+        if [ -n "${{ inputs.args }}" ]; then
+          ARGS="${ARGS} ${{ inputs.args }}"
+        fi
+
+        REPORT_PATH=""
+        if [ "${{ inputs.format }}" = "sarif" ]; then
+          REPORT_PATH="${{ runner.temp }}/kafkaspectre.sarif"
+          echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+          set +e
+          kafkaspectre audit ${ARGS} > "${REPORT_PATH}"
+          RAW_EXIT_CODE=$?
+          set -e
+        elif [ "${{ inputs.format }}" = "json" ] || [ "${{ inputs.format }}" = "spectrehub" ]; then
+          REPORT_PATH="${{ runner.temp }}/kafkaspectre.json"
+          echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+          set +e
+          kafkaspectre audit ${ARGS} > "${REPORT_PATH}"
+          RAW_EXIT_CODE=$?
+          set -e
+        else
+          set +e
+          kafkaspectre audit ${ARGS}
+          RAW_EXIT_CODE=$?
+          set -e
+        fi
+
+        EXIT_CODE=0
+        if [ "${RAW_EXIT_CODE}" -eq 6 ]; then
+          EXIT_CODE=1
+        elif [ "${RAW_EXIT_CODE}" -ne 0 ]; then
+          EXIT_CODE=2
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
+        if [ "${EXIT_CODE}" -eq 2 ]; then
+          echo "::error::KafkaSpectre encountered a configuration, connection, or execution error (raw exit code ${RAW_EXIT_CODE})"
+          exit 2
+        fi
+
+        if [ "${EXIT_CODE}" -eq 1 ]; then
+          echo "::warning::KafkaSpectre found audit findings (raw exit code ${RAW_EXIT_CODE})"
+        fi
+
+    - name: Upload SARIF
+      if: inputs.upload-sarif == 'true' && inputs.format == 'sarif' && always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.report-path }}
+        category: kafkaspectre
